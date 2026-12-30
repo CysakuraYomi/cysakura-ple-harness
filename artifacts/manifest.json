@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-30T14:07:51Z",
+  "harness": {
+    "name": "cysakura-ple",
+    "model_api": "gemini/gemini-3.8-flash",
+    "tree": "52a406cc5988186d7094bccce03242174fd074ada2a6d3f3d6aa14f20e03cb5b",
+    "files": {
+      ".github/scripts/plan_tasks.py": "100644 c79ed13f2da94ea2170a224d208f4db5ee3672f2",
+      ".github/workflows/dev-eval.yml": "100644 ad9d53d8219e42b553893876fc5f3e9ff3c031ec",
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 b99b32e4d303ce9e96cf96eb999f0e00b2d1d9c2",
+      "serve.py": "100644 82bc685bb0ad62a3f49d47cddad4ef9a9d329bea",
+      "submission.yaml": "100644 aaa03cb02eba2c120ad50bb9146834e09f0be602",
+      "task_env/__init__.py": "100644 d5baef18ee181304641cec7c638976e752d72520",
+      "task_env/plugin.yaml": "100644 8c04ee1f503a556332508c006b98f7e8bb8594ec",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "thinking_patch.py": "100644 32ed33970c9f5894dc4b3734994555b00dac11b0",
+      "vision.py": "100644 98bfa936a848cd97c33fa51b9496d1eb708fec05"
+    },
+    "commit": "9663157f8a2b7d0cc793b6628481cc5fe2ba21a2",
+    "dirty": true
+  },
+  "tasks": {
+    "frame-extension-method": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "run",
+      "trial": "frame-extension-method__p9TrHLS",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "52a406cc5988186d7094bccce03242174fd074ada2a6d3f3d6aa14f20e03cb5b",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "seismic-diaphragm-shear": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "run",
+      "trial": "seismic-diaphragm-shear__yQGsJ9Z",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "52a406cc5988186d7094bccce03242174fd074ada2a6d3f3d6aa14f20e03cb5b",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "wind-diaphragm-shear": {
+      "run": "run",
+      "trial": "wind-diaphragm-shear__jfTJhKR",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "52a406cc5988186d7094bccce03242174fd074ada2a6d3f3d6aa14f20e03cb5b",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}

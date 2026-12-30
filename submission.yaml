@@ -26,4 +26,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 
 env:
+  # serve.py lowers this to the highest level the declared model accepts
   REASONING_EFFORT: "xhigh"
+  # serve.py's own limit per task, in minutes (the evaluator's is 360)
+  TASK_TIME_LIMIT_MIN: "270"

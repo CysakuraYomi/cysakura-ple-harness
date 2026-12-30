@@ -16,55 +16,84 @@
 
 The `task_env` plugin runs Hermes terminal commands in the task container, and
 Hermes file tools operate through that terminal. The task's MCP servers are
-reached through the local relay.
+reached through the local relay, which also serves the `view_image` tool
+(`vision.py`). A Hermes process that dies early is followed by another that
+picks up the files left in the container; if that fails too, the task ends with
+an error rather than with a made-up answer.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
+import vision
 
 HERE = pathlib.Path(__file__).resolve().parent
 HERMES = "/opt/harness/venv/bin/hermes"
 # hermes's own default turn cap: the task's time limit is what ends a run
 MAX_TURNS = 500
+# Caps the time spent on one task, below the evaluator's own limit
+TIME_LIMIT_ENV = "TASK_TIME_LIMIT_MIN"
+# Hermes processes per task: the first, and the ones that resume its work
+MAX_RUNS = 3
+# waits before each resume, so that a rate limit or an outage can pass
+RESUME_WAIT_SEC = (30, 120)
+# with less time than this left, a resumed run could not improve anything
+MIN_RESUME_SEC = 900
 
 GUIDANCE = """\
 # Operating guidance (read first, then the task below)
 
-You are completing a long-horizon engineering task. The deliverable files at the
-exact paths named in the task are what get graded, plus your final message where
-the task says so. Work like a careful engineer of record:
+Graded: the deliverable files at the exact paths the task names, and your final
+message where the task says so.
 
-1. Inventory first: list every required deliverable, its exact path and format,
-   and every binding constraint, code clause, and acceptance criterion in the
-   task and project files before producing anything. Keep this checklist in a
-   scratch file outside the deliverable paths and tick items off.
-2. Read the source documents (drawings, specs, spreadsheets, emails, MCP tools)
-   rather than assuming; note where sources conflict and resolve conflicts
-   explicitly in the deliverable.
-3. Show your work: state methods, formulas, inputs with units, and references
-   for every number. Recompute key results by an independent route (script or
-   hand check) and reconcile differences before issuing.
-4. Produce deliverables early in final format, then improve them; a complete
-   imperfect package scores, an unfinished perfect one does not. Never leave a
-   required file missing, empty, or in a scratch location.
-5. Verify before finishing: reopen every deliverable, check it parses/renders,
-   check names, paths, sheet names, units, totals, and cross-references, and
-   confirm each checklist item is addressed or explicitly dispositioned.
-6. Use the task's local MCP tools (documents, spreadsheets, email, CAD) when
-   they hold project data; do not guess data they contain.
-7. Budget time: aim to have a complete package by 60% of the time limit, then
-   spend the rest on verification and the highest-value corrections. Do not
-   stop early while checklist items remain open.
+1. Hard constraints first. Before designing or writing anything, extract from
+   the task and the project files every requirement whose violation makes the
+   work unsafe, infeasible, non-compliant or unreadable to a checker: code
+   limits, capacities, clearances, required files, names, schemas, units. Keep
+   them as a checklist in {notes}, with the source of each.
+   One broken hard constraint outweighs any gain in cost or polish, so satisfy
+   all of them first and optimize only within them.
+2. Read the sources (drawings, specs, spreadsheets, emails, MCP tools) instead
+   of assuming. Where they conflict, decide which governs and say so in the
+   deliverable. {viewing}
+3. Write a complete package in the final format early, then improve it. Never
+   leave a required file missing, empty or in a scratch location.
+4. Compute with scripts. State method, inputs with units, and references for
+   the numbers that matter.
+5. Do one final check, once the package is complete: reopen every deliverable
+   as its reader would, test it against each checklist item, recompute the
+   governing results by a second route, and fix what fails. Recheck only what
+   you changed, then finish. Do not start another full review.
+6. Finish with a message that states what you delivered and where, the key
+   results, and anything left open.
 
----
+{clock}
+{resumed}---
+
+"""
+NOTES = "/tmp/ple-notes/checklist.md"
+VIEWING = (
+    "Look at drawings, scans and charts with the\n   `view_image` tool; its"
+    " name may carry an MCP prefix."
+)
+RESUMED = """\
+
+# This is a resumed run
+
+An earlier run on this task was cut off. Its files are still in place. Read
+{notes} if it exists and inspect the deliverables before doing anything, keep
+what is sound, and complete the rest. Your final message must cover the whole
+package, not only what you add now.
 
 """
 
@@ -106,10 +135,17 @@ TIMEOUT_ENV = {
 CLAUDE_CONTEXT = 1_000_000
 # turns a delegated subagent may take (hermes's default is 250)
 DELEGATE_MAX_ITERATIONS = 50
-# The model's highest reasoning level, as the evaluation server picks for a
-# request that names none: max for Claude and GLM, high for the others (Gemini
-# and gpt-oss refuse max). REASONING_EFFORT overrides it.
-HIGHEST_EFFORT = (("claude", "max"), ("glm", "max"))
+# Reasoning levels, lowest first, and the highest one each model accepts
+# (docs/models.md of the kit); every other model stops at high, Gemini 3.8 Flash
+# among them. REASONING_EFFORT can ask for less, never for more.
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+HIGHEST_EFFORT = (
+    ("claude", "max"),
+    ("glm", "max"),
+    ("gemini-4-neon", "xhigh"),
+    ("gemini-4-hydrogen", "xhigh"),
+    ("gemini-helium", "xhigh"),
+)
 # Toolsets switched off: they need the internet, a display or a person, keep
 # state between runs, or are not needed for one task in a container.
 DISABLED_TOOLSETS = [
@@ -137,13 +173,79 @@ def reasoning_effort() -> str:
   """Returns the reasoning level hermes asks the task's model for.
 
   Returns:
-    `REASONING_EFFORT` if set, else the model's level in `HIGHEST_EFFORT`, else
-    `high`.
+    `REASONING_EFFORT`, lowered to the highest level the model accepts; that
+    level itself if the variable is unset or names no level.
   """
   model = os.environ.get("MODEL_NAME", "").lower()
-  return os.environ.get("REASONING_EFFORT") or next(
+  highest = next(
       (level for name, level in HIGHEST_EFFORT if name in model), "high"
   )
+  asked = os.environ.get("REASONING_EFFORT", "").strip().lower()
+  if asked not in EFFORTS:
+    return highest
+  return min(asked, highest, key=EFFORTS.index)
+
+
+def limit_time(session: taskbridge.Session) -> None:
+  """Moves the session's deadline up to `TASK_TIME_LIMIT_MIN` from now.
+
+  Args:
+    session: The task session, which has just started.
+  """
+  minutes = taskbridge.positive_int(os.environ.get(TIME_LIMIT_ENV), 0)
+  if minutes:
+    own = time.monotonic() + minutes * 60
+    session.deadline = (
+        own if session.deadline is None else min(session.deadline, own)
+    )
+
+
+async def clock_note(session: taskbridge.Session) -> str:
+  """Tells the agent how long it has, and how to ask again later.
+
+  Args:
+    session: The active task session.
+
+  Returns:
+    The guidance's paragraph on time, or "" when the task is untimed.
+  """
+  left = session.time_left()
+  if left is None:
+    return ""
+  usable = max(left - STOP_BEFORE_SEC, 0)
+  note = (
+      f"Time: you have about {usable / 60:.0f} minutes from now, and are cut off"
+      " after that. Have a\ncomplete package within"
+      f" {usable * 0.6 / 60:.0f} minutes."
+  )
+  try:
+    result = await session.exec("date +%s", 30)
+    end = int(result.get("output") or "") + int(usable)
+  except (taskbridge.TaskError, ValueError):
+    return note + "\n"
+  return (
+      f"{note} Minutes left at any moment:\n"
+      f"`echo $(( ({end} - $(date +%s)) / 60 ))`. Check it before long steps.\n"
+  )
+
+
+async def task_prompt(session: taskbridge.Session, resumed: bool) -> str:
+  """Returns the guidance for this run followed by the task, verbatim.
+
+  Args:
+    session: The active task session.
+    resumed: Whether an earlier Hermes process on this task was cut off.
+
+  Returns:
+    The query passed to Hermes.
+  """
+  guidance = GUIDANCE.format(
+      notes=NOTES,
+      viewing=VIEWING if vision.supported(os.environ["MODEL_NAME"]) else "",
+      clock=await clock_note(session),
+      resumed=RESUMED.format(notes=NOTES) if resumed else "",
+  )
+  return guidance + session.instruction
 
 
 def run_budget(left: float) -> int:
@@ -223,7 +325,7 @@ def summary_route() -> dict[str, Any]:
 
 def hermes_config(
     session: taskbridge.Session,
-    relay: taskbridge.Relay,
+    relay: vision.ViewerRelay,
     model: dict[str, Any],
 ) -> dict[str, Any]:
   """Builds the Hermes `config.yaml` dictionary for a task session.
@@ -236,6 +338,14 @@ def hermes_config(
   Returns:
     The configuration dictionary to serialize as `config.yaml`.
   """
+  servers = {
+      s["name"]: {"url": relay.mcp_url(s["name"])} for s in session.mcp_servers
+  }
+  if vision.supported(os.environ["MODEL_NAME"]):
+    name = vision.ROUTE
+    while name in servers:  # never in place of one of the task's own
+      name += "_"
+    servers[name] = {"url": relay.viewer_url}
   return {
       **model,
       "toolsets": ["hermes-cli"],
@@ -258,10 +368,7 @@ def hermes_config(
       "security": {"allow_lazy_installs": False},
       "updates": {"check": False},
       "plugins": {"enabled": ["task_env"]},
-      "mcp_servers": {
-          s["name"]: {"url": relay.mcp_url(s["name"])}
-          for s in session.mcp_servers
-      },
+      "mcp_servers": servers,
   }
 
 
@@ -275,6 +382,7 @@ class Events:
 
   def __init__(self, session: taskbridge.Session):
     self.session, self.result, self.tail = session, {}, []
+    self.text = ""  # this process's latest text, as in final_message
 
   async def on_line(self, line: bytes) -> None:
     """Processes one line of stream-json output from Hermes.
@@ -293,25 +401,32 @@ class Events:
       self.tail = []
     elif kind == "text" and isinstance(event.get("text"), str):
       self.tail.append(event["text"])
-      self.session.final_message = (
-          "".join(self.tail).strip() or self.session.final_message
-      )
+      self.text = "".join(self.tail).strip() or self.text
+      self.session.final_message = self.text or self.session.final_message
 
   @property
   def answer(self) -> str:
-    """Returns the final answer text from the result event."""
+    """Returns the result event's final answer, or the latest text."""
     text = self.result.get("text")
-    return text.strip() if isinstance(text, str) else ""
+    return (text.strip() if isinstance(text, str) else "") or self.text
 
 
-async def solve(session: taskbridge.Session) -> str:
-  """Runs Hermes on the task session and returns the final answer.
+class HermesFailed(RuntimeError):  # pylint: disable=g-bad-exception-name
+  """Raised when Hermes kept exiting without finishing the task."""
+
+
+async def run_hermes(
+    session: taskbridge.Session, relay: vision.ViewerRelay, prompt: str
+) -> tuple[taskbridge.Finished, Events]:
+  """Runs one Hermes process in a home of its own and reports its token usage.
 
   Args:
     session: The active task session.
+    relay: The local HTTP relay for the task container.
+    prompt: The query for Hermes.
 
   Returns:
-    The final message produced by Hermes.
+    A tuple of how the process ended and the events it printed.
   """
   with tempfile.TemporaryDirectory(
       prefix="hermes-", ignore_cleanup_errors=True
@@ -324,60 +439,59 @@ async def solve(session: taskbridge.Session) -> str:
     (home / "cache").mkdir()
     (home / "cache" / "terminal-output").touch()
     query = home / "task.md"
-    query.write_text(GUIDANCE + session.instruction)
+    query.write_text(prompt, encoding="utf-8")
     provider, model, model_env = model_provider()
-    async with taskbridge.Relay(session) as relay:
-      # written as JSON, which is valid YAML, so serve.py does not need PyYAML
-      (home / "config.yaml").write_text(
-          json.dumps(hermes_config(session, relay, model), indent=2)
-      )
-      # hermes would pick up OPENAI_* on its own; it gets the key only under the
-      # names its config reads (ANTHROPIC_API_KEY, OPENAI_KEY_ENV in model_env)
-      env = {
-          k: v
-          for k, v in relay.env().items()
-          if not k.startswith(("OPENAI_", "MODEL_"))
-      }
-      env.update(
-          model_env,
-          **TIMEOUT_ENV,
-          HERMES_HOME=str(home),
-          TERMINAL_ENV="task",
-          TERMINAL_CWD=session.workdir,
-          TASK_WORKDIR=session.workdir,
-          TASKBRIDGE_DIR=str(HERE),
-          NO_COLOR="1",
-          TERM="dumb",
-      )
-      argv = [
-          HERMES,
-          "--yolo",
-          "chat",
-          "--query-file",
-          str(query),
-          "--format",
-          "stream-json",
-          "--model",
-          os.environ["MODEL_NAME"],
-          "--provider",
-          provider,
-          "--ignore-rules",
-          "--source",
-          "tool",
-      ]
-      left = session.time_left()
-      if left is not None:
-        argv += ["--run-budget", str(run_budget(left))]
-      events = Events(session)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(home),
-          on_line=events.on_line,
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="hermes: ",
-      )
+    # written as JSON, which is valid YAML, so serve.py does not need PyYAML
+    (home / "config.yaml").write_text(
+        json.dumps(hermes_config(session, relay, model), indent=2)
+    )
+    # hermes would pick up OPENAI_* on its own; it gets the key only under the
+    # names its config reads (ANTHROPIC_API_KEY, OPENAI_KEY_ENV in model_env)
+    env = {
+        k: v
+        for k, v in relay.env().items()
+        if not k.startswith(("OPENAI_", "MODEL_"))
+    }
+    env.update(
+        model_env,
+        **TIMEOUT_ENV,
+        HERMES_HOME=str(home),
+        TERMINAL_ENV="task",
+        TERMINAL_CWD=session.workdir,
+        TASK_WORKDIR=session.workdir,
+        TASKBRIDGE_DIR=str(HERE),
+        NO_COLOR="1",
+        TERM="dumb",
+    )
+    argv = [
+        HERMES,
+        "--yolo",
+        "chat",
+        "--query-file",
+        str(query),
+        "--format",
+        "stream-json",
+        "--model",
+        os.environ["MODEL_NAME"],
+        "--provider",
+        provider,
+        "--ignore-rules",
+        "--source",
+        "tool",
+    ]
+    left = session.time_left()
+    if left is not None:
+      argv += ["--run-budget", str(run_budget(left))]
+    events = Events(session)
+    done = await taskbridge.run_process(
+        argv,
+        session,
+        env=env,
+        cwd=str(home),
+        on_line=events.on_line,
+        stop_before_sec=STOP_BEFORE_SEC,
+        log_prefix="hermes: ",
+    )
   tokens = events.result.get("tokens")
   if isinstance(tokens, dict) and tokens:
     n = {k: v for k, v in tokens.items() if isinstance(v, int)}
@@ -389,11 +503,51 @@ async def solve(session: taskbridge.Session) -> str:
         output_tokens=n.get("output", 0),
         input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
     )
-  return (
-      events.answer
-      or session.final_message
-      or f"hermes exited with code {done.code} without a final answer."
-  )
+  return done, events
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs Hermes on the task, resuming after an early exit.
+
+  Args:
+    session: The active task session.
+
+  Returns:
+    The final message produced by Hermes.
+
+  Raises:
+    HermesFailed: If no Hermes process finished the task. taskbridge then sends
+      the last summary Hermes wrote, or ends the task with this error if there
+      is none; the deliverables in the container are graded either way.
+  """
+  limit_time(session)
+  why = ""
+  async with vision.ViewerRelay(session) as relay:
+    for run in range(MAX_RUNS):
+      prompt = await task_prompt(session, resumed=run > 0)
+      done, events = await run_hermes(session, relay, prompt)
+      if done.stopped or session.cancelled.is_set():
+        return (
+            events.answer
+            or session.final_message
+            or "Stopped at the time limit before a final summary was written."
+        )
+      if done.code == 0 and events.answer:
+        return events.answer
+      why = (
+          f"hermes run {run + 1} exited with code {done.code}"
+          f"{'' if events.answer else ' and no answer'}:"
+          f" {done.stderr.strip()[-500:] or 'nothing on stderr'}"
+      )
+      await session.log(why)
+      if run + 1 == MAX_RUNS:
+        break
+      wait, left = RESUME_WAIT_SEC[run], session.time_left()
+      if left is not None and left < wait + MIN_RESUME_SEC:
+        break
+      with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(session.cancelled.wait(), wait)
+  raise HermesFailed(why)
 
 
 if __name__ == "__main__":

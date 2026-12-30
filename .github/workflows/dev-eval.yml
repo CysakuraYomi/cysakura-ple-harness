@@ -1,0 +1,228 @@
+name: dev-eval
+
+# plan: which tasks still need a run
+# eval: one job per task, each with a runner and the 6 h job limit of its own
+# commit: merges every finished task's artifacts and pushes them in one commit
+#
+# To continue after an interruption, either use "Re-run failed jobs" on the run
+# or start the workflow again with `resume` on: finished tasks are skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "Comma-separated dev task ids, or all"
+        default: "frame-extension-method,wind-diaphragm-shear,seismic-diaphragm-shear"
+      local_model:
+        description: "Local-run model_api for artifact generation"
+        default: "gemini/gemini-3.8-flash"
+      resume:
+        description: "Skip tasks this harness and model already finished"
+        type: boolean
+        default: true
+      parallel:
+        description: "Tasks at once (they share the API key's rate limit)"
+        default: "2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-eval-${{ github.ref }}
+
+env:
+  LOCAL_MODEL: ${{ inputs.local_model }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tasks: ${{ steps.plan.outputs.tasks }}
+      count: ${{ steps.plan.outputs.count }}
+      kit: ${{ steps.kit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry-src
+      - name: Clone competition kit
+        id: kit
+        run: |
+          git clone --depth 1 https://github.com/google-research/ple ple
+          echo "sha=$(git -C ple rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Pick tasks
+        id: plan
+        working-directory: ple
+        env:
+          TASKS: ${{ inputs.tasks }}
+          RESUME: ${{ inputs.resume }}
+        run: |
+          sed -i "s|^model_api:.*|model_api: ${LOCAL_MODEL}|" ../entry-src/submission.yaml
+          uv run python ../entry-src/.github/scripts/plan_tasks.py ../entry-src
+
+  eval:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+    steps:
+      - name: Free disk
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          path: entry-src
+          persist-credentials: false
+      - name: Clone competition kit
+        env:
+          KIT_SHA: ${{ needs.plan.outputs.kit }}
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth 1 https://github.com/google-research/ple "$KIT_SHA"
+          git -C ple checkout -q FETCH_HEAD
+      - name: Install uv, the kit and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv tool install harbor==0.20.0 --with websockets
+          uv sync --project ple
+      # Only this job's copy changes; the committed submission.yaml keeps the
+      # model that is submitted, and manifest.json records the one used here.
+      - name: Set the local-run model
+        run: |
+          sed -i "s|^model_api:.*|model_api: ${LOCAL_MODEL}|" entry-src/submission.yaml
+          grep '^model_api:' entry-src/submission.yaml
+      - name: Run the task
+        working-directory: ple
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          # Interrupt the run while the job still has time to keep its results.
+          # Signal eval/run.py alone: a second SIGINT would kill Harbor outright.
+          left=$(( JOB_START + 335 * 60 - $(date +%s) ))
+          timeout --foreground --signal=INT --kill-after=240 "$left" \
+            .venv/bin/python eval/run.py ../entry-src \
+            --tasks "$TASK" --trials 1 --no-export --out ../run
+      - name: Pack results
+        id: pack
+        if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          [ -d run ] || { echo "::error::$TASK left no run folder"; exit 1; }
+          cd run
+          # Workflow artifacts are public in a public repository
+          for secret in "$GEMINI_API_KEY" "$HF_TOKEN"; do
+            if [ -n "$secret" ] && grep -rqF -- "$secret" .; then
+              echo "::error::a secret is in the results of $TASK; not uploading them"
+              exit 1
+            fi
+          done
+          # A tar keeps hidden files and names that upload-artifact refuses
+          find . \( -path './artifacts/*' -o -name results.json \
+            -o -name harbor.log -o -name serve.log \) -type f -print0 |
+            tar --null -czf ../run.tar.gz -T -
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Upload results
+        if: always() && steps.pack.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.task }}
+          path: run.tar.gz
+          overwrite: true
+          retention-days: 14
+
+  commit:
+    needs: [plan, eval]
+    # Also after failed tasks or a cancelled run: the finished ones are kept
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry-src
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Clone competition kit
+        env:
+          KIT_SHA: ${{ needs.plan.outputs.kit }}
+        run: |
+          git init -q ple
+          git -C ple fetch -q --depth 1 https://github.com/google-research/ple "$KIT_SHA"
+          git -C ple checkout -q FETCH_HEAD
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: run-*
+          path: downloads
+      - name: Merge artifacts
+        id: merge
+        working-directory: ple
+        run: |
+          shopt -s nullglob
+          failed=0
+          for tar in ../downloads/*/run.tar.gz; do
+            name=$(basename "$(dirname "$tar")")
+            mkdir -p "../runs/$name"
+            tar -xzf "$tar" -C "../runs/$name"
+            if [ ! -f "../runs/$name/artifacts/manifest.json" ]; then
+              echo "::warning::$name measured nothing"
+              continue
+            fi
+            uv run python -m kit artifacts ../entry-src --from "../runs/$name" || failed=1
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+      - name: Commit and push once
+        working-directory: entry-src
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          [ -d artifacts ] || { echo "::error::no task produced artifacts"; exit 1; }
+          git config user.name "Cysakura"
+          git config user.email "CysakuraYomi@users.noreply.github.com"
+          git add -A artifacts
+          if git diff --cached --quiet; then
+            echo "nothing new to commit"
+            exit 0
+          fi
+          git commit -q -m "dev artifacts (${LOCAL_MODEL})"
+          git show --stat --format=%s HEAD | tail -n 40
+          git push origin "HEAD:$BRANCH" || {
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:$BRANCH"
+          }
+      - name: Summarize scores
+        run: |
+          {
+            echo "| Task | Reward | Ended |"
+            echo "|---|---|---|"
+            jq -r '.tasks | to_entries[] | "| \(.key) | \(.value.reward) | \(.value.ended) |"' \
+              entry-src/artifacts/manifest.json
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report merge problems
+        if: steps.merge.outputs.failed != '0'
+        run: |
+          echo "::error::kit artifacts reported a problem; see the merge step"
+          exit 1

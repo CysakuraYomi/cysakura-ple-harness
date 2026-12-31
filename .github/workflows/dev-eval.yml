@@ -134,6 +134,21 @@ jobs:
               exit 1
             fi
           done
+          # The scan passed: show the end of the server log, so that a failure
+          # can be read here. Nothing in it may act as a workflow command.
+          logs=$(find . -name serve.log -type f || true)
+          if [ -n "$logs" ]; then
+            mark=$(cat /proc/sys/kernel/random/uuid)
+            echo "::stop-commands::$mark"
+            while IFS= read -r log; do
+              echo "=== last 200 lines of $log"
+              tail -n 200 -- "$log" || true
+              echo
+            done <<< "$logs"
+            echo "::$mark::"
+          else
+            echo "$TASK left no serve.log"
+          fi
           # A tar keeps hidden files and names that upload-artifact refuses
           find . \( -path './artifacts/*' -o -name results.json \
             -o -name harbor.log -o -name serve.log \) -type f -print0 |

@@ -30,6 +30,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -59,25 +60,48 @@ GUIDANCE = """\
 Graded: the deliverable files at the exact paths the task names, and your final
 message where the task says so.
 
-1. Hard constraints first. Before designing or writing anything, extract from
-   the task and the project files every requirement whose violation makes the
-   work unsafe, infeasible, non-compliant or unreadable to a checker: code
-   limits, capacities, clearances, required files, names, schemas, units. Keep
-   them as a checklist in {notes}, with the source of each.
-   One broken hard constraint outweighs any gain in cost or polish, so satisfy
-   all of them first and optimize only within them.
-2. Read the sources (drawings, specs, spreadsheets, emails, MCP tools) instead
+1. Package first. A run can be cut off without warning, by a model quota or by
+   the time limit. Cut off with no package, it scores 0; an imperfect early
+   package earns credit. So within your first 15 or so tool calls, and BEFORE
+   reading the whole project in depth:
+   - list the files, and read the task's deliverable list and any templates;
+   - write a COMPLETE skeleton package in the final format at the exact
+     deliverable path: every required file present under its required name,
+     templates copied and filled with the best values you have so far, and
+     zipped if the task asks for a zip;
+   - list in {notes} which values are still provisional.
+   Then improve it in place, and rebuild the zip after every round of
+   improvement, so that the deliverable path always holds your best complete
+   version. Never leave a required file missing, empty or in a scratch
+   location. Replace every provisional value before you finish, or name it as
+   open in the deliverable and in your final message.
+2. Hard constraints next. Extract from the task and the project files every
+   requirement whose violation makes the work unsafe, infeasible, non-compliant
+   or unreadable to a checker: code limits, capacities, clearances, required
+   files, names, schemas, units. Keep them as a checklist in {notes},
+   with the source of each. One broken hard constraint outweighs any gain in
+   cost or polish, so satisfy all of them before you optimize anything.
+3. Read the sources (drawings, specs, spreadsheets, emails, MCP tools) instead
    of assuming. Where they conflict, decide which governs and say so in the
    deliverable. {viewing}
-3. Write a complete package in the final format early, then improve it. Never
-   leave a required file missing, empty or in a scratch location.
-4. Compute with scripts. State method, inputs with units, and references for
+4. Spend tokens carefully: everything you print is sent again with every later
+   model call and uses up the quota.
+   - Batch reads: one command or script that prints a compact digest of many
+     files, not many exploratory calls.
+   - Print only what you need: search with grep, take the sheets, columns,
+     layers or pages that matter, and cap long output with head. Never dump a
+     whole spreadsheet, DXF or PDF into the conversation.
+   - Write each finding, with its source, into {notes} as you go,
+     and consult that file instead of reading a source again.
+   This limits what you print, not what you check: still open every source that
+   can govern the work.
+5. Compute with scripts. State method, inputs with units, and references for
    the numbers that matter.
-5. Do one final check, once the package is complete: reopen every deliverable
+6. Do one final check, once the package is complete: reopen every deliverable
    as its reader would, test it against each checklist item, recompute the
    governing results by a second route, and fix what fails. Recheck only what
    you changed, then finish. Do not start another full review.
-6. Finish with a message that states what you delivered and where, the key
+7. Finish with a message that states what you delivered and where, the key
    results, and anything left open.
 
 {clock}
@@ -97,8 +121,21 @@ An earlier run on this task was cut off. Its files are still in place. Read
 {notes} if it exists and inspect the deliverables before doing anything, keep
 what is sound, and complete the rest. Your final message must cover the whole
 package, not only what you add now.
-
+{quota}
 """
+# added to RESUMED when the earlier run ended on a rate limit or spent quota
+RESUMED_QUOTA = """\
+
+The earlier run was stopped by the model's quota (HTTP 429), and this one may be
+too. So FIRST, before any new reading of the project files, write or refresh the
+complete package at the exact deliverable path, zipped if the task asks for a
+zip, from {notes} and the files already on disk. One call to
+see what is there is enough to start. Only then read what is still missing, in
+small batches, and update the package after each one.
+"""
+QUOTA_ERROR = re.compile(
+    r"\b429\b|quota|rate.?limit|resource.?exhausted", re.IGNORECASE
+)
 
 # hermes is told to wrap up this long before the limit: at max effort one model
 # call can take minutes
@@ -149,6 +186,13 @@ HIGHEST_EFFORT = (
     ("gemini-4-hydrogen", "xhigh"),
     ("gemini-helium", "xhigh"),
 )
+# Flash and Flash-Lite called with one's own AI Studio key (`gemini/<model>`,
+# local runs only) stop at medium: thinking tokens use up the free tier's quota,
+# and a run that hits it can end with no deliverable. The kit strips the
+# provider from MODEL_NAME, so MODEL_API is what tells these runs from
+# google-cloud/ ones, which keep the levels above.
+LOCAL_FLASH = re.compile(r"gemini/.*flash", re.IGNORECASE)
+LOCAL_FLASH_EFFORT = "medium"
 # Limits on the Hermes output kept to explain a failed run: characters per
 # logged line, characters quoted in the failure reason, and, for each kind of
 # line, how many are logged per process and how many are remembered
@@ -190,6 +234,8 @@ def reasoning_effort() -> str:
   highest = next(
       (level for name, level in HIGHEST_EFFORT if name in model), "high"
   )
+  if LOCAL_FLASH.match(os.environ.get("MODEL_API", "").strip()):
+    highest = min(highest, LOCAL_FLASH_EFFORT, key=EFFORTS.index)
   asked = os.environ.get("REASONING_EFFORT", "").strip().lower()
   if asked not in EFFORTS:
     return highest
@@ -225,8 +271,8 @@ async def clock_note(session: taskbridge.Session) -> str:
   usable = max(left - STOP_BEFORE_SEC, 0)
   note = (
       f"Time: you have about {usable / 60:.0f} minutes from now, and are cut off"
-      " after that. Have a\ncomplete package within"
-      f" {usable * 0.6 / 60:.0f} minutes."
+      " after that. The\nskeleton package comes first (item 1);"
+      f" have the real one complete within {usable * 0.6 / 60:.0f} minutes."
   )
   try:
     result = await session.exec("date +%s", 30)
@@ -239,21 +285,36 @@ async def clock_note(session: taskbridge.Session) -> str:
   )
 
 
-async def task_prompt(session: taskbridge.Session, resumed: bool) -> str:
+def hit_quota(done: taskbridge.Finished, events: Events) -> bool:
+  """Returns whether a failed run's output mentions a 429 or a spent quota.
+
+  Args:
+    done: How the Hermes process ended.
+    events: The events it printed.
+  """
+  said = (*events.errors, *events.plain, events.failure, done.stderr)
+  return any(QUOTA_ERROR.search(text) for text in said)
+
+
+async def task_prompt(
+    session: taskbridge.Session, resumed: bool, quota: bool = False
+) -> str:
   """Returns the guidance for this run followed by the task, verbatim.
 
   Args:
     session: The active task session.
     resumed: Whether an earlier Hermes process on this task was cut off.
+    quota: Whether a rate limit or a spent quota is what cut it off.
 
   Returns:
     The query passed to Hermes.
   """
+  extra = RESUMED_QUOTA.format(notes=NOTES) if quota else ""
   guidance = GUIDANCE.format(
       notes=NOTES,
       viewing=VIEWING if vision.supported(os.environ["MODEL_NAME"]) else "",
       clock=await clock_note(session),
-      resumed=RESUMED.format(notes=NOTES) if resumed else "",
+      resumed=RESUMED.format(notes=NOTES, quota=extra) if resumed else "",
   )
   return guidance + session.instruction
 
@@ -645,10 +706,10 @@ async def solve(session: taskbridge.Session) -> str:
       is none; the deliverables in the container are graded either way.
   """
   limit_time(session)
-  why = ""
+  why, quota = "", False
   async with vision.ViewerRelay(session) as relay:
     for run in range(MAX_RUNS):
-      prompt = await task_prompt(session, resumed=run > 0)
+      prompt = await task_prompt(session, resumed=run > 0, quota=quota)
       done, events = await run_hermes(session, relay, prompt)
       if done.stopped or session.cancelled.is_set():
         return (
@@ -665,6 +726,7 @@ async def solve(session: taskbridge.Session) -> str:
           f" {redact(done.stderr).strip()[-WHY_CHARS:] or 'nothing'}"
       )
       await report(session, why)
+      quota = hit_quota(done, events)
       if run + 1 == MAX_RUNS:
         break
       wait, left = RESUME_WAIT_SEC[run], session.time_left()

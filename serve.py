@@ -25,14 +25,17 @@ an error rather than with a made-up answer.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any
+import urllib.parse
 
 import taskbridge
 import vision
@@ -146,6 +149,13 @@ HIGHEST_EFFORT = (
     ("gemini-4-hydrogen", "xhigh"),
     ("gemini-helium", "xhigh"),
 )
+# Limits on the Hermes output kept to explain a failed run: characters per
+# logged line, characters quoted in the failure reason, and, for each kind of
+# line, how many are logged per process and how many are remembered
+LOG_CHARS = 2000
+WHY_CHARS = 500
+MAX_LOGGED = 50
+KEPT_LINES = 20
 # Toolsets switched off: they need the internet, a display or a person, keep
 # state between runs, or are not needed for one task in a container.
 DISABLED_TOOLSETS = [
@@ -372,17 +382,108 @@ def hermes_config(
   }
 
 
+def redact(text: str) -> str:
+  """Returns `text` without the value of any `*_KEY` or `*_TOKEN` variable.
+
+  Call it before shortening a text: the workflow's secret scan looks for whole
+  keys and would miss one that was cut in half.
+
+  Args:
+    text: Text on its way to a log.
+  """
+  for name, value in os.environ.items():
+    value = value.strip()
+    if name.endswith(("_KEY", "_TOKEN")) and len(value) >= 8:
+      text = text.replace(value, "[redacted]")
+  return text
+
+
+async def report(session: taskbridge.Session, text: str) -> None:
+  """Logs `text` to the evaluator and to stderr, which `serve.log` captures.
+
+  Args:
+    session: The active task session.
+    text: The message, already passed through `redact`.
+  """
+  print(text, file=sys.stderr, flush=True)
+  await session.log(text)
+
+
+def model_summary(provider: str) -> str:
+  """Describes the model settings of a Hermes run, without any secret.
+
+  Args:
+    provider: The Hermes provider from `model_provider`.
+
+  Returns:
+    One line with the model, provider, reasoning level, endpoint host, and
+    whether `MODEL_API_KEY` is set (its length, never its value).
+  """
+  url = os.environ.get("ANTHROPIC_BASE_URL") or os.environ.get("MODEL_BASE_URL")
+  try:
+    host = urllib.parse.urlsplit(url or "").hostname
+  except ValueError:
+    host = None
+  size = len(os.environ.get("MODEL_API_KEY", ""))
+  return (
+      f"hermes start: model={os.environ['MODEL_NAME']} provider={provider}"
+      f" reasoning_effort={reasoning_effort()} host={host or 'unknown'}"
+      f" MODEL_API_KEY={f'set, {size} characters' if size else 'missing'}"
+  )
+
+
+def is_error(event: dict[str, Any]) -> bool:
+  """Returns whether a stream-json event reports a failure of the run.
+
+  Tool events do not count: a failed command is normal work for the agent.
+
+  Args:
+    event: The parsed event.
+  """
+  kind = event.get("type")
+  if kind in ("text", "tool_use", "tool_result"):
+    return False
+  names = f"{kind} {event.get('subtype')}".lower()
+  return (
+      "error" in names
+      or "fail" in names
+      or bool(event.get("is_error") or event.get("error"))
+  )
+
+
 class Events:
   """Collects Hermes stream-json events and tracks the latest response text.
 
   The text emitted after the last tool call is stored as the session's final
   message so far, ensuring a cancelled task or an early exit still has an
-  answer. The `result` event holds the final answer and token counts.
+  answer. The `result` event holds the final answer and token counts. Error
+  events, and stdout lines that are not events, are logged and the last ones
+  kept, so that a failed run can say what went wrong.
   """
 
   def __init__(self, session: taskbridge.Session):
     self.session, self.result, self.tail = session, {}, []
     self.text = ""  # this process's latest text, as in final_message
+    self.errors = collections.deque(maxlen=KEPT_LINES)
+    self.plain = collections.deque(maxlen=KEPT_LINES)  # stdout, not events
+    self.kinds = collections.Counter()  # events seen, by type
+    self.logged = collections.Counter()  # lines noted, by label
+
+  async def note(self, label: str, kept: collections.deque, text: str) -> None:
+    """Remembers a diagnostic line and logs it, up to `MAX_LOGGED` per label.
+
+    Args:
+      label: What the line is, for the log.
+      kept: Where to remember it: `errors` or `plain`.
+      text: The line.
+    """
+    text = redact(text)[:LOG_CHARS]
+    kept.append(text)
+    self.logged[label] += 1
+    if self.logged[label] <= MAX_LOGGED:
+      await report(self.session, f"hermes {label}: {text}")
+    elif self.logged[label] == MAX_LOGGED + 1:
+      await report(self.session, f"hermes {label}: further lines not logged")
 
   async def on_line(self, line: bytes) -> None:
     """Processes one line of stream-json output from Hermes.
@@ -393,8 +494,19 @@ class Events:
     try:
       event = json.loads(line)
     except ValueError:
+      event = None
+    if not isinstance(event, dict):
+      if text := line.decode("utf-8", "replace").strip():
+        await self.note("stdout", self.plain, text)
       return
-    kind = event.get("type") if isinstance(event, dict) else None
+    kind = event.get("type")
+    self.kinds[str(kind)[:40]] += 1
+    if is_error(event):
+      # the telling fields first, so that shortening the line keeps them
+      order = ("type", "subtype", "error", "message")
+      first = {k: event[k] for k in order if k in event}
+      text = json.dumps({**first, **event}, ensure_ascii=False)
+      await self.note("error event", self.errors, text)
     if kind == "result":
       self.result = event
     elif kind in ("tool_use", "tool_result"):
@@ -409,6 +521,17 @@ class Events:
     """Returns the result event's final answer, or the latest text."""
     text = self.result.get("text")
     return (text.strip() if isinstance(text, str) else "") or self.text
+
+  @property
+  def failure(self) -> str:
+    """Returns the best explanation of a failed run that stdout gave."""
+    if self.errors:
+      return self.errors[-1][:WHY_CHARS]
+    if self.plain:  # the end, where a traceback names its exception
+      return "\n".join(self.plain)[-WHY_CHARS:]
+    seen = ", ".join(f"{k} x{n}" for k, n in self.kinds.items()) or "none"
+    result = redact(json.dumps(self.result, ensure_ascii=False))[:WHY_CHARS]
+    return f"no error reported (events: {seen[:WHY_CHARS]}; result: {result})"
 
 
 class HermesFailed(RuntimeError):  # pylint: disable=g-bad-exception-name
@@ -483,6 +606,7 @@ async def run_hermes(
     if left is not None:
       argv += ["--run-budget", str(run_budget(left))]
     events = Events(session)
+    await report(session, model_summary(provider))
     done = await taskbridge.run_process(
         argv,
         session,
@@ -537,9 +661,10 @@ async def solve(session: taskbridge.Session) -> str:
       why = (
           f"hermes run {run + 1} exited with code {done.code}"
           f"{'' if events.answer else ' and no answer'}:"
-          f" {done.stderr.strip()[-500:] or 'nothing on stderr'}"
+          f" {events.failure}; stderr:"
+          f" {redact(done.stderr).strip()[-WHY_CHARS:] or 'nothing'}"
       )
-      await session.log(why)
+      await report(session, why)
       if run + 1 == MAX_RUNS:
         break
       wait, left = RESUME_WAIT_SEC[run], session.time_left()

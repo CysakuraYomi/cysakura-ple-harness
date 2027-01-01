@@ -95,12 +95,31 @@ message where the task says so.
      and consult that file instead of reading a source again.
    This limits what you print, not what you check: still open every source that
    can govern the work.
-5. Compute with scripts. State method, inputs with units, and references for
-   the numbers that matter.
-6. Do one final check, once the package is complete: reopen every deliverable
-   as its reader would, test it against each checklist item, recompute the
-   governing results by a second route, and fix what fails. Recheck only what
-   you changed, then finish. Do not start another full review.
+5. Compute with scripts, and get the governing numbers right: a complete
+   package with wrong numbers scores no more than no package. State method,
+   inputs with units, and references for the numbers that matter.
+   - Keep a governing-values table in {notes}: every number that decides
+     pass or fail, with its source, units, sign or direction convention,
+     and which load case, combination or direction governs and why.
+   - Run closure checks where they apply: reactions sum to the applied
+     load, totals cross-foot, capacity meets demand with the margin
+     stated. A failed closure check means an input or a formula is wrong;
+     find it, do not paper over it.
+   - In spreadsheet deliverables, leave live formulas in the cells where
+     the template expects calculation, not pasted values; and make every
+     number in a report or memo match the workbook's computed cells
+     exactly, audited by reading the workbook back with a script.
+   - Before polishing prose or formatting, spend the effort on the
+     governing calculation: load path, tributary areas, distribution
+     factors, code factors. Polish on wrong numbers earns nothing.
+6. Do one final check, once the package is complete: unzip the final zip
+   into a scratch directory and verify its file list against the
+   deliverable inventory (names, count, none empty); reopen every
+   deliverable as its reader would; test it against each checklist item;
+   recompute the governing results by a second route and confirm the
+   deliverable carries those values; grep the deliverables for TBD, TODO,
+   placeholder or XXX and replace anything found. Fix what fails, recheck
+   only what you changed, then finish. Do not start another full review.
 7. Finish with a message that states what you delivered and where, the key
    results, and anything left open.
 
